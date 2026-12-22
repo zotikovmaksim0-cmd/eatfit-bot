@@ -11,6 +11,7 @@ from urllib.parse import quote
 from aiohttp import ClientSession, ClientTimeout, web
 import threading
 import asyncio
+from service.loyalty_store import configured_store, LoyaltyStorageError
 
 from telegram.ext import (
     Application,
@@ -43,7 +44,7 @@ def get_main_keyboard():
     )
 
 
-TOKEN = "8447362025:AAFJQGBdXpP2A4cKEZYcDz-fBHy8c9LEEVE"
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 
 carts = {}
 
@@ -55,7 +56,7 @@ orders = {}
 
 ORDER_CHAT_ID = int(os.getenv("ORDER_CHAT_ID", "-5442251534"))
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://eatfit-bot.onrender.com").rstrip("/")
-APP_VERSION = "owner-admin-v1"
+APP_VERSION = "loyalty-supabase-v2"
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 SUPABASE_URL = os.getenv(
     "SUPABASE_URL", "https://mlezdundixgtjopaxfsg.supabase.co"
@@ -91,6 +92,8 @@ LEVELS = [
 
 users = {}
 admin_tokens = {}
+loyalty_store = None
+loyalty_request_lock = asyncio.Lock()
 
 
 def write_json_file(path, data):
@@ -232,7 +235,7 @@ def active_bonus_entries(user):
         amount = int(entry.get("amount", 0))
         if amount > 0 and expires_at >= now:
             entries.append({**entry, "amount": amount})
-    if not entries and int(user.get("bonus_balance", 0)) > 0:
+    if "bonus_entries" not in user and int(user.get("bonus_balance", 0)) > 0:
         entries.append({
             "amount": int(user.get("bonus_balance", 0)),
             "source": "legacy",
@@ -282,15 +285,16 @@ def level_discount_rate(level):
 
 
 def save_users():
-    write_json_file(USERS_FILE, users)
+    if loyalty_store is None:
+        raise LoyaltyStorageError('loyalty_storage_not_ready')
+    loyalty_store.save(users)
 
 
 def load_users():
-    global users
-
-    if USERS_FILE.exists():
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            users = json.load(f)
+    global users, loyalty_store
+    if loyalty_store is None:
+        loyalty_store = configured_store(SUPABASE_URL)
+    users = loyalty_store.load()
 
 
 def save_admin_tokens():
@@ -1748,61 +1752,16 @@ async def loyalty_register(request):
         if not auth_user:
             return cors_response({"success": False, "error": "auth_required"}, status=401)
         data = await request.json()
-        phone, user = get_user_by_phone(data.get("phone"))
-        if not phone:
-            return cors_response({"success": False, "error": "invalid_phone"}, status=400)
-
-        auth_phone, auth_profile = get_user_by_auth(auth_user)
-        if auth_profile and auth_phone != phone:
-            return cors_response({"success": False, "error": "account_already_linked"}, status=409)
-        if user and user.get("auth_user_id") and user.get("auth_user_id") != auth_user.get("id"):
-            return cors_response({"success": False, "error": "phone_already_registered"}, status=409)
-        if user and not user.get("auth_user_id"):
-            submitted_name = str(data.get("name") or "").strip().casefold()
-            submitted_surname = str(data.get("surname") or "").strip().casefold()
-            stored_name = str(user.get("name") or "").strip().casefold()
-            stored_surname = str(user.get("surname") or "").strip().casefold()
-            if (stored_name and submitted_name != stored_name) or (
-                stored_surname and submitted_surname != stored_surname
-            ):
-                return cors_response({"success": False, "error": "profile_mismatch"}, status=409)
-
-        is_new = user is None
-        user = user or {}
-        welcome_bonus_granted = bool(user.get("welcome_bonus_granted", False))
-        users[phone] = {
-            **user,
-            "name": data.get("name", user.get("name", "")),
-            "surname": data.get("surname", user.get("surname", "")),
-            "email": str(auth_user.get("email") or "").strip().lower(),
-            "auth_user_id": auth_user.get("id"),
-            "phone": phone,
-            "contact_method": data.get("contact_method", user.get("contact_method", "")),
-            "contact_value": data.get("contact_value", user.get("contact_value", "")),
-            "bonus_balance": int(user.get("bonus_balance", 0)),
-            "bonus_entries": user.get("bonus_entries", []),
-            "xp": int(user.get("xp", 0)),
-            "coins": int(user.get("coins", 0)),
-            "streak_days": int(user.get("streak_days", 0)),
-            "last_order_date": user.get("last_order_date", ""),
-            "orders_count": int(user.get("orders_count", 0)),
-            "total_spent": int(user.get("total_spent", 0)),
-            "created_at": user.get("created_at", now_iso()),
-            "updated_at": now_iso(),
-            "welcome_bonus_granted": welcome_bonus_granted,
-        }
-        if is_new and not welcome_bonus_granted:
-            add_bonus_entry(users[phone], WELCOME_BONUS, "welcome", WELCOME_BONUS_DAYS)
-            users[phone]["welcome_bonus_granted"] = True
-        else:
-            active_bonus_entries(users[phone])
-        save_users()
-
-        return cors_response({
-            "success": True,
-            "is_new": is_new,
-            "user": public_user(users[phone]),
-        })
+        # Registration and the welcome reservation are committed atomically in Postgres.
+        phone = normalize_phone(data.get('phone'))
+        name = str(data.get('name') or '').strip()
+        surname = str(data.get('surname') or '').strip()
+        if not phone or not name or not surname:
+            return cors_response({'success': False, 'error': 'invalid_profile'}, status=400)
+        result = loyalty_store.register(auth_user, {'phone': phone, 'name': name, 'surname': surname})
+        load_users()
+        return cors_response({'success': True, 'is_new': result['is_new'],
+                              'user': public_user(result['user'])})
     except Exception as e:
         return cors_response({"success": False, "error": str(e)}, status=500)
 
@@ -1917,6 +1876,7 @@ async def version(request):
         "data_dir": str(DATA_DIR),
         "orders_file_exists": ORDERS_FILE.exists(),
         "users_file_exists": USERS_FILE.exists(),
+        "loyalty_storage": "supabase" if loyalty_store else "unavailable",
     })
 
 
@@ -2123,8 +2083,21 @@ async def telegram_webhook(request):
         return web.Response(text="webhook error", status=500)
 
 
+@web.middleware
+async def durable_loyalty_middleware(request, handler):
+    if request.method == 'OPTIONS' or request.path in ('/version', '/test'):
+        return await handler(request)
+    # Serialize this process; database revisions prevent lost writes across processes.
+    async with loyalty_request_lock:
+        try:
+            load_users()
+            return await handler(request)
+        except LoyaltyStorageError:
+            return cors_response({'success': False, 'error': 'loyalty_storage_unavailable'}, status=503)
+
+
 def create_web_app():
-    app_web = web.Application()
+    app_web = web.Application(middlewares=[durable_loyalty_middleware])
     app_web.router.add_route("*", "/site-order", site_order)
     app_web.router.add_route("*", "/loyalty-register", loyalty_register)
     app_web.router.add_route("*", "/loyalty-status", loyalty_status)
