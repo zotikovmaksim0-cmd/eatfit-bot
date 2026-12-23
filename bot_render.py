@@ -12,6 +12,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 import threading
 import asyncio
 from service.loyalty_store import configured_store, LoyaltyStorageError
+from telegram.error import TelegramError, BadRequest
 
 from telegram.ext import (
     Application,
@@ -56,7 +57,7 @@ orders = {}
 
 ORDER_CHAT_ID = int(os.getenv("ORDER_CHAT_ID", "-5442251534"))
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://eatfit-bot.onrender.com").rstrip("/")
-APP_VERSION = "loyalty-supabase-v2"
+APP_VERSION = "telegram-status-v3"
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 SUPABASE_URL = os.getenv(
     "SUPABASE_URL", "https://mlezdundixgtjopaxfsg.supabase.co"
@@ -807,15 +808,19 @@ async def update_order_status_message(order_number, status, bot, chat_id=None, m
     updated_text = order_text_with_status(order, status)
     updated_keyboard = build_status_keyboard(order_number, status)
     target_chat_id = chat_id or ORDER_CHAT_ID
-    target_message_id = order.get("manager_message_id") or message_id
+    target_message_id = message_id or order.get("manager_message_id")
 
     if target_message_id:
-        await bot.edit_message_text(
-            chat_id=target_chat_id,
-            message_id=target_message_id,
-            text=updated_text,
-            reply_markup=updated_keyboard,
-        )
+        try:
+            await bot.edit_message_text(
+                chat_id=target_chat_id,
+                message_id=target_message_id,
+                text=updated_text,
+                reply_markup=updated_keyboard,
+            )
+        except BadRequest as error:
+            if "message is not modified" not in str(error).lower():
+                raise
     else:
         sent_message = await bot.send_message(
             chat_id=target_chat_id,
@@ -1500,11 +1505,20 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
 async def status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
 
-    data = query.data.split("|")
+    data = (query.data or "").split("|", 1)
+    if len(data) != 2 or not data[1] or not query.message:
+        return
     status = data[0].replace("orderstatus_", "").replace("status_", "")
     order_number = data[1]
     status_map = order_status_map()
-    await query.answer(f"Меняю статус: {status_map.get(status, status)}")
+    if status not in status_map:
+        return
+    # The webhook acknowledges before database I/O. Expired acknowledgements
+    # must never prevent a valid status from being saved and rendered.
+    try:
+        await query.answer(f"Меняю статус: {status_map.get(status, status)}")
+    except TelegramError:
+        pass
 
     if order_number not in orders:
         orders[order_number] = {
@@ -1523,16 +1537,6 @@ async def status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         apply_loyalty_payment(order_number)
         orders[order_number]["updated_at"] = now_iso()
     save_orders()
-
-    if user_id:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                f"📦 Обновление заказа\n\n"
-                f"Заказ: {order_number}\n\n"
-                f"Статус: {status_map[status]}"
-            )
-        )
 
     try:
         try:
@@ -1555,6 +1559,16 @@ async def status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_orders()
     except Exception as e:
         print("STATUS UPDATE ERROR:", e)
+    # A blocked customer chat must not stop the manager message update.
+    if user_id:
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(f"📦 Обновление заказа\n\nЗаказ: {order_number}\n\n"
+                      f"Статус: {status_map[status]}"),
+            )
+        except TelegramError:
+            print("STATUS CUSTOMER NOTIFICATION FAILED")
 
 
 async def cancel_order_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2076,7 +2090,15 @@ async def telegram_webhook(request):
     try:
         data = await request.json()
         update = Update.de_json(data, telegram_app.bot)
-        await telegram_app.process_update(update)
+        if update.callback_query:
+            try:
+                await asyncio.wait_for(update.callback_query.answer(), timeout=3)
+            except (TelegramError, asyncio.TimeoutError):
+                pass
+        async with loyalty_request_lock:
+            # Do not block Telegram acknowledgement on the synchronous RPC.
+            await asyncio.to_thread(load_users)
+            await telegram_app.process_update(update)
         return web.Response(text="ok")
     except Exception as e:
         print("TELEGRAM WEBHOOK ERROR:", e)
@@ -2085,7 +2107,7 @@ async def telegram_webhook(request):
 
 @web.middleware
 async def durable_loyalty_middleware(request, handler):
-    if request.method == 'OPTIONS' or request.path in ('/version', '/test'):
+    if request.method == 'OPTIONS' or request.path in ('/version', '/test', '/telegram-webhook'):
         return await handler(request)
     # Serialize this process; database revisions prevent lost writes across processes.
     async with loyalty_request_lock:
